@@ -231,7 +231,9 @@ Write-Host "   pastes through the dictation helper, $shortcut, cancel: Shift+Esc
 
 # --- 5. Start everything, and at every login -------------------------------------------------------------------------
 Step "Starting"
-Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Dictation helper" -Value "`"$HelperExe`""
+$RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if (!(Test-Path $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }   # a fresh Windows profile may not have it yet
+Set-ItemProperty -Path $RunKey -Name "Dictation helper" -Value "`"$HelperExe`""
 Start-Process -FilePath $HelperExe
 Start-Process -FilePath $handyExe
 $ping = @'
