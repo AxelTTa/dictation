@@ -307,6 +307,7 @@ class Helper:
         """The text to paste and where: the accurate pass if it agrees with Handy's, then punctuation."""
         began = time.time()
         # Your words put back ("Hallie" -> Hally) even when Handy's own text goes out, also with no accurate pass.
+        import accurate
         text, source = accurate.fix_words(handy), "Handy's text"
         if self.accurate:
             reply = self.accurate.finish(handy)
