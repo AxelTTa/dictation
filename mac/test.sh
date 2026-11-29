@@ -124,7 +124,7 @@ check "accurate pass too slow: Handy's text within 2.5 s ($out, ${waited}s)" '[[
 support="$HOME/Library/Application Support/handy-router"
 common="${0:A:h}/../common"
 # The words a test speaker uses, whatever the installed list holds.
-printf 'YellowForce\nPriya\nPostgres\nOAuth\n' > "$tmp/vocabulary.txt"
+printf 'YellowForce <- yellow force, yellow forest\nPriya\nPostgres\nOAuth\nClaude <- cloud +code|accounts -google\nClaude Code\nHally <- Hallie, Halley\nMarky <- marquee, Marquis\nKimi <- Kimmy\n' > "$tmp/vocabulary.txt"
 export HANDY_ACCURATE_VOCABULARY="$tmp/vocabulary.txt"
 if [[ -d "$support/py/transcribe_cpp" ]]; then
   out=$(/usr/bin/python3 - "${common:A}" <<'PY'
@@ -140,6 +140,8 @@ print(json.dumps([
   a.drop_made_up("Send it to Priya today. Thank you for watching!", "send it to priya today"),
   a.drop_made_up("First part done. Thanks for watching. Second part starts now", "first part done second part starts now"),
   a.drop_made_up("I told them thank you for watching the kids.", "i told them thank you for watching the kids"),
+  a.fix_words("Ask Hallie and Kimmy's chat, then the marquee agent, on cloud code with both cloud accounts."),
+  a.fix_words("Check the Google Cloud accounts and the yellow forest dashboard."),
 ]))
 PY
 )
@@ -150,6 +152,8 @@ PY
   check "custom words joined exactly, never fuzzily" '[[ $out == *"use the YellowForce CRM and Postgres, figure out the rest"* ]]'
   check "a looping piece is caught, a short repeat is not" '[[ $out == *"true, false, ["* ]]'
   check "\"Thank you for watching\" Handy never heard is dropped, at the end or mid-text" '[[ $out == *"[\"Send it to Priya today.\", 1]"* && $out == *"[\"First part done. Second part starts now\", 1]"* ]]'
+  check "words heard wrong are put back (Hallie, Kimmy, marquee, cloud code)" '[[ $out == *"Ask Hally and Kimi'\''s chat, then the Marky agent, on Claude Code with both Claude accounts."* ]]'
+  check "only where the arrows say: Google Cloud stays" '[[ $out == *"Check the Google Cloud accounts and the YellowForce dashboard."* ]]'
   check "the same words are kept when you said them" '[[ $out == *"[\"I told them thank you for watching the kids.\", 0]"* ]]'
   if [[ -f "$HOME/Library/Application Support/com.pais.handy/models/ggml-large-v3-q5_0.bin" || -n $(ls "$support"/models/whisper-large-v3*.gguf 2>/dev/null) ]]; then
     say -o "$tmp/say.aiff" "Ask Priya to update the YellowForce dashboard before Friday afternoon, and check every number twice." && \

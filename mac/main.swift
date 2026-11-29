@@ -630,10 +630,11 @@ func accurate(_ text: String) -> String {
     }
     guard let answer = try? JSONSerialization.jsonObject(with: Data(reply)) as? [String: Any] else { return text }
     let why = answer["why"] as? String ?? ""
-    guard answer["used"] as? String == "accurate", let better = answer["text"] as? String,
-          !better.trimmingCharacters(in: .whitespaces).isEmpty else {
+    // Handy's text comes back too, with your words put back ("Hallie" -> Hally): use it when Handy's goes out.
+    let fixed = (answer["text"] as? String).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+    guard answer["used"] as? String == "accurate", let better = fixed else {
         textSource = " (Handy's text: \(why))"
-        return text
+        return fixed ?? text
     }
     textSource = " (accurate pass, \(answer["ms"] as? Int ?? 0)ms)"
     return better

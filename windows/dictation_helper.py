@@ -306,12 +306,14 @@ class Helper:
     def answer(self, handy):
         """The text to paste and where: the accurate pass if it agrees with Handy's, then punctuation."""
         began = time.time()
-        text, source = handy, "Handy's text"
+        # Your words put back ("Hallie" -> Hally) even when Handy's own text goes out, also with no accurate pass.
+        text, source = accurate.fix_words(handy), "Handy's text"
         if self.accurate:
             reply = self.accurate.finish(handy)
             if reply.get("used") == "accurate" and reply.get("text", "").strip():
                 text, source = reply["text"], f"accurate pass, {reply.get('ms', 0)}ms"
             else:
+                text = reply.get("text", "").strip() and reply["text"] or text
                 source = f"Handy's text: {reply.get('why', '?')}"
             log("accurate " + " ".join(f"{k}={v}" for k, v in reply.items() if k != "text"))
         punctuated = False

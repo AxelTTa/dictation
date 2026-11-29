@@ -54,6 +54,13 @@ irm https://raw.githubusercontent.com/AxelTTa/dictation/main/windows/install.ps1
 
 Add the names, products and jargon that come out wrong, one per line, spelled the way you want them. Put the most important first: Whisper only reads about the first 65. Each change counts from your next dictation.
 
+A word that still comes out wrong: put what you hear after an arrow, and it is fixed in every dictation, whichever model wrote it:
+
+```
+Hally <- Hallie, Halley
+Claude Code <- cloud code
+```
+
 - **Mac:** `~/Library/Application Support/handy-router/vocabulary.txt`
 - **Windows:** `%LOCALAPPDATA%\dictation\vocabulary.txt`
 

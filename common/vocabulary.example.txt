@@ -3,7 +3,10 @@
 # One term per line, spelled the way you want it written. Lines starting with # are ignored.
 # Installed to ~/Library/Application Support/handy-router/vocabulary.txt; edit that copy (read again at every piece).
 # Handy's custom words are added after these. Multi-word terms ("Claude Code") are also joined when a model splits them.
-Claude Code
+# A word that keeps coming out wrong: add what you hear after an arrow, comma-separated (fixed in every dictation).
+# +a|b: only when the next word is a or b. -a|b: not after a or b.
+Claude <- clod, clawed, cloud +code|account|accounts|chat|chats -google
+Claude Code <- cloud code
 OpenAI
 GitHub
 OAuth

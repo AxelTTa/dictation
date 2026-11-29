@@ -91,16 +91,81 @@ VOCABULARY = os.environ.get("HANDY_ACCURATE_VOCABULARY") or os.path.join(HERE, "
 def vocabulary():
     """Your words, most important first: vocabulary.txt (names, products, jargon; not in the shared repo) then Handy's
     custom words. Models that take a vocabulary are biased towards these spellings."""
-    terms = []
+    terms = [term for term, _ in vocabulary_lines()]
+    seen = {t.lower() for t in terms}
+    return terms + [w for w in custom_words() if w.lower() not in seen]
+
+
+def vocabulary_lines():
+    """(term, what it is heard as) per line of vocabulary.txt: "Hally <- Hallie, Halley" gives ("Hally", "Hallie, Halley")."""
+    out = []
     try:
         for line in open(VOCABULARY, encoding="utf-8"):
             line = line.strip()
             if line and not line.startswith("#"):
-                terms.append(line)
+                term, _, heard = line.partition("<-")
+                if term.strip():
+                    out.append((term.strip(), heard.strip()))
     except OSError:
         pass
-    seen = {t.lower() for t in terms}
-    return terms + [w for w in custom_words() if w.lower() not in seen]
+    return out
+
+
+def _bare_word(word):
+    """A word as it compares: lower case, no punctuation, no possessive 's."""
+    return re.sub(r"'s$", "", re.sub(r"[^a-z0-9']", "", word.lower().replace("’", "'"))).replace("'", "")
+
+
+def heard_rules():
+    """What a word is heard as, longest first: (heard words, next word must be one of, not after one of, the term)."""
+    rules = []
+    for term, heard in vocabulary_lines():
+        for alias in heard.split(","):
+            words, after, not_after = [], None, set()
+            for token in alias.split():
+                if token.startswith("+") and len(token) > 1:
+                    after = set(token[1:].lower().split("|"))
+                elif token.startswith("-") and len(token) > 1:
+                    not_after = set(token[1:].lower().split("|"))
+                else:
+                    words.append(_bare_word(token))
+            if words and all(words):
+                rules.append((words, after, not_after, term))
+    return sorted(rules, key=lambda r: -len(r[0]))
+
+
+def fix_heard(text):
+    """Puts your words back where a model wrote what it heard instead ("Hallie" for Hally, "cloud code" for Claude Code),
+    as listed after the arrows in vocabulary.txt. Punctuation and a possessive 's stay."""
+    rules = heard_rules()
+    if not rules:
+        return text
+    words = text.split()
+    bare = [_bare_word(w) for w in words]
+    out, i = [], 0
+    while i < len(words):
+        for heard, after, not_after, term in rules:
+            n = len(heard)
+            if bare[i:i + n] != heard or any(re.search(r"[.,?!;:]$", w) for w in words[i:i + n - 1]):
+                continue
+            if after is not None and (i + n >= len(words) or bare[i + n] not in after):
+                continue
+            if not_after and i > 0 and bare[i - 1] in not_after:
+                continue
+            head = re.match(r"^[^A-Za-z0-9]*", words[i]).group()
+            tail = re.search(r"(['’]s)?[^A-Za-z0-9]*$", words[i + n - 1]).group()
+            out.append(head + term + tail)
+            i += n
+            break
+        else:
+            out.append(words[i])
+            i += 1
+    return " ".join(out)
+
+
+def fix_words(text):
+    """Your words, both ways: what a model heard instead, then split-up or re-cased terms."""
+    return fix_custom_words(fix_heard(text))
 
 
 class Recording:
@@ -229,8 +294,9 @@ class Helper:
     def finish(self, handy):
         began = time.time()
         rec = self.latest
+        handy = fix_words(handy)  # Handy's text gets your words too, for when it is the one that goes out
         if rec is None or rec.served or began - rec.began > MAX_AGE:
-            return {"text": "", "used": "handy", "why": "no recording captured"}
+            return {"text": handy, "used": "handy", "why": "no recording captured"}
         rec.served = True
         time.sleep(SETTLE)
         with self.lock:
@@ -242,8 +308,8 @@ class Helper:
         waited = time.time() - began
         info = {"seconds": round(rec.frames() / 50, 1), "pieces": rec.pieces, "tail": round(tail / 50, 1), "ms": int(waited * 1000)}
         if len(rec.texts) < rec.pieces or any(rec.texts[i] is None for i in rec.texts):
-            return {"text": "", "used": "handy", "why": "accurate pass not done in time", **info}
-        found = fix_custom_words(" ".join(rec.texts[i] for i in sorted(rec.texts) if rec.texts[i]))
+            return {"text": handy, "used": "handy", "why": "accurate pass not done in time", **info}
+        found = fix_words(" ".join(rec.texts[i] for i in sorted(rec.texts) if rec.texts[i]))
         found, dropped = drop_made_up(found, handy)
         text, used, why = choose(found, handy, rec.language)
         if dropped:

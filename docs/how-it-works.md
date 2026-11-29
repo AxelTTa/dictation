@@ -41,6 +41,7 @@ Any piece that is missing, slow or unsure falls back to the step before. The wor
 **Your words are matched exactly, never fuzzily.**
 - **Handy's own setting.** Handy's fuzzy word fixer at its default 0.18 rewrote ordinary words ("out" to OAuth). The setup sets it to 0.05, so it only joins exact split-ups.
 - **The accurate pass, multi-word terms.** It joins a term the model split ("Yellow Force" to YellowForce).
+- **What a model hears instead.** Lines like `Hally <- Hallie, Halley` in `vocabulary.txt` put your word back wherever it was heard as one of those, in Whisper's text and in Handy's when Handy's goes out. `+a|b` limits a fix to when the next word is a or b, `-a|b` skips it after a or b, so "cloud accounts" becomes "Claude accounts" but "Google Cloud" stays.
 - **The accurate pass, single words.** It re-cases a single word only when it is not ordinary English. On Windows, which has no English word list, it never re-cases single words.
 
 **Punctuation.**
