@@ -161,6 +161,19 @@ final class Recordings {
     private var stopped: Date?
     /// Whether macOS ever showed Handy recording during this recording. Never: its mic gave no sound at all.
     private var heard = false
+    /// When Handy itself logged the end of this recording (a quick Fn tap ends it within half a second).
+    private var handyEnded: Date?
+    /// No sound at all, and not a quick tap: a tap that Handy ended in under a second is not a dead mic (Dec 3: one
+    /// 0.2 s tap was taken for a dead mic, and the restart that followed left Fn doing nothing until the next login).
+    private var micGaveNothing: Bool {
+        guard !heard, let began else { return false }
+        return handyEnded.map { $0.timeIntervalSince(began) >= 1.0 } ?? true
+    }
+
+    /// Handy logged that the recording ended (its own stop, before any text).
+    func handyStopped() {
+        if began != nil, handyEnded == nil { handyEnded = Date() }
+    }
     private var finished = Date.distantPast
     private var timer: Timer?
     /// Called once when Handy's mic closes (the accurate-pass capture stops there).
@@ -175,11 +188,12 @@ final class Recordings {
         // (Nov 14: three taps in a row each recorded ~1 s, read by Handy as holds, and only the last was logged).
         if let previous = began, let closed = stopped {
             log("no text came out of a \(Int(closed.timeIntervalSince(previous).rounded()))s recording (Handy heard no speech)")
-            if !heard { micDead() }
+            if micGaveNothing { micDead() }
         }
         began = Date()
         stopped = nil
         heard = false
+        handyEnded = nil
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
     }
@@ -232,7 +246,7 @@ final class Recordings {
         let length = stop.timeIntervalSince(began)
         guard Date().timeIntervalSince(stop) > quietGrace ?? (15 + length / 10) else { return }
         log("no text came out of a \(Int(length.rounded()))s recording (Handy heard no speech)")
-        if !heard { micDead() } else if length >= 1.5 { sound("Funk") }
+        if micGaveNothing { micDead() } else if length >= 1.5 { sound("Funk") }
         finish()
     }
 }
@@ -251,6 +265,69 @@ final class ChannelReader {
             noteHandyChannels(Int(line.dropFirst("Channels: ".count)), quietly: quietly)
             openingMics = false
         }
+    }
+}
+
+/// Fn pressed on its own and Handy did nothing: its key listener is alive but deaf (Dec 3, after a restart of Handy
+/// 0.10.1, until the next login). Two such presses in a row restart Handy, at most once every 5 minutes.
+final class FnWatch {
+    var lastHandyLine = Date.distantPast
+    var busy: () -> Bool = { false }
+    private var downAt: Date?
+    private var withOtherKey = false
+    private var misses = 0
+    private var lastRepair = Date.distantPast
+    private var tap: CFMachPort?
+
+    func start() {
+        guard CGPreflightListenEventAccess() || AXIsProcessTrusted() else {
+            log("not watching Fn presses (no permission to see keys)")
+            return
+        }
+        let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue) | CGEventMask(1 << CGEventType.keyDown.rawValue)
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+                                          eventsOfInterest: mask, callback: { _, type, event, me in
+            if let me { Unmanaged<FnWatch>.fromOpaque(me).takeUnretainedValue().seen(type, event) }
+            return Unmanaged.passUnretained(event)
+        }, userInfo: me) else {
+            log("not watching Fn presses (could not listen to keys)")
+            return
+        }
+        self.tap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        log("watching Fn presses")
+    }
+
+    private func seen(_ type: CGEventType, _ event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        }
+        if type == .keyDown { withOtherKey = true; return }
+        let flags = event.flags
+        let fn = flags.contains(.maskSecondaryFn)
+        let others: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+        if fn, downAt == nil, flags.intersection(others).isEmpty {
+            downAt = Date()
+            withOtherKey = false
+        } else if !fn, let pressed = downAt {
+            downAt = nil
+            guard !withOtherKey, !busy() else { return }  // fn+key, or a dictation running: not a press for Handy
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { self.check(pressed) }
+        }
+    }
+
+    private func check(_ pressed: Date) {
+        guard lastHandyLine < pressed else { misses = 0; return }
+        misses += 1
+        log("Fn pressed and Handy did nothing (\(misses) in a row)")
+        guard misses >= 2, Date().timeIntervalSince(lastRepair) > 300, env["HANDY_ROUTER_HANDY_LOG"] == nil else { return }
+        misses = 0
+        lastRepair = Date()
+        sound("Funk")
+        restartHandy("Fn did nothing in Handy twice in a row; restarted Handy")
     }
 }
 
@@ -291,7 +368,10 @@ func runWatch() -> Never {
         log("Handy has waited \(Int(openingLimit))s for macOS to open the mic; nothing is being recorded")
         sound("Funk")
     }
+    let fnWatch = FnWatch()
+    fnWatch.busy = { recordings.busy }
     let tail = LogTail(path: handyLogPath) { line in
+        fnWatch.lastHandyLine = Date()
         channels.read(line)
         if line.contains("Using device: ") { opening = Date() }
         if line.contains(startMarker) {
@@ -300,6 +380,8 @@ func runWatch() -> Never {
             recordings.started()
             capture.start()
             if pickCloserMic { picker.start(heard: handyChannels) }
+        } else if line.contains("Live preview finalized") || line.contains("recording stopped after") {
+            recordings.handyStopped()
         } else if line.contains(pasteMarker) {
             recordings.pasted()
         } else if line.contains(cancelMarker) {
@@ -310,7 +392,10 @@ func runWatch() -> Never {
     tail.start()
     watchMics()
     // Only the real Handy gets restarted, never from a test watcher on a temp log.
-    if env["HANDY_ROUTER_HANDY_LOG"] == nil { keepHandyHealthy { recordings.busy } }
+    if env["HANDY_ROUTER_HANDY_LOG"] == nil {
+        keepHandyHealthy { recordings.busy }
+        fnWatch.start()
+    }
     if pickCloserMic { askForMic() }
     RunLoop.main.run()
     exit(0)
