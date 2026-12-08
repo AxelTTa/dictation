@@ -145,6 +145,9 @@ print(json.dumps([
   a.drop_made_up("Send it to Priya today. Thank you for watching!", "send it to priya today"),
   a.drop_made_up("First part done. Thanks for watching. Second part starts now", "first part done second part starts now"),
   a.drop_made_up("I told them thank you for watching the kids.", "i told them thank you for watching the kids"),
+  a.choose("Alpha bravo charlie delta echo foxtrot.", "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima", "en")[0],
+  a.choose("Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november.", "alpha bravo charlie delta echo foxtrot", "en")[1],
+  a.choose("One two three. Ten eleven twelve thirteen.", "one two three four five six seven eight nine ten eleven twelve thirteen", "en")[0],
   a.fix_words("Ask Hallie and Kimmy's chat, then the marquee agent, on cloud code with both cloud accounts."),
   a.fix_words("Check the Google Cloud accounts and the yellow forest dashboard."),
 ]))
@@ -157,9 +160,34 @@ PY
   check "custom words joined exactly, never fuzzily" '[[ $out == *"use the YellowForce CRM and Postgres, figure out the rest"* ]]'
   check "a looping piece is caught, a short repeat is not" '[[ $out == *"true, false, ["* ]]'
   check "\"Thank you for watching\" Handy never heard is dropped, at the end or mid-text" '[[ $out == *"[\"Send it to Priya today.\", 1]"* && $out == *"[\"First part done. Second part starts now\", 1]"* ]]'
+  check "the accurate pass lost the end: Handy's last words are put back" '[[ $out == *"\"Alpha bravo charlie delta echo foxtrot. Golf hotel india juliet kilo lima\""* ]]'
+  check "Handy lost the end: the accurate pass's longer text is still used" '[[ $out == *"kilo lima\", \"accurate\", \"One two three."* ]]'
+  check "the accurate pass lost a stretch in the middle: Handy's words fill it" '[[ $out == *"\"One two three. Four five six seven eight nine Ten eleven twelve thirteen.\""* ]]'
   check "words heard wrong are put back (Hallie, Kimmy, marquee, cloud code)" '[[ $out == *"Ask Hally and Kimi'\''s chat, then the Marky agent, on Claude Code with both Claude accounts."* ]]'
   check "only where the arrows say: Google Cloud stays" '[[ $out == *"Check the Google Cloud accounts and the YellowForce dashboard."* ]]'
   check "the same words are kept when you said them" '[[ $out == *"[\"I told them thank you for watching the kids.\", 0]"* ]]'
+# A busy accurate pass (3 s without reading) must not cost the capture any audio (Dec 8: a 0.5 s send limit dropped
+# the last 49 s of a 147 s dictation).
+sock="/tmp/handy-router-stall-$$.sock"; rm -f "$sock"
+/usr/bin/python3 - "$sock" > "$tmp/stall.out" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
+c, _ = s.accept(); got = 0; slept = False
+while True:
+    if not slept and got > 64000:
+        time.sleep(3); slept = True
+    b = c.recv(65536)
+    if not b:
+        break
+    got += len(b)
+print(got)
+PY
+stall=$!
+sleep 0.5
+/usr/bin/python3 -c 'import sys,array; sys.stdout.buffer.write(array.array("f",[0.1]*64000).tobytes())' \
+  | HANDY_ROUTER_MODE=stream HANDY_ROUTER_ACCURATE="$sock" "$bin" x > "$tmp/stream.out"
+wait $stall; rm -f "$sock"
+check "a busy accurate pass loses no audio (4 s sent through a 3 s stall)" '[[ $(cat $tmp/stream.out) == sent && $(cat $tmp/stall.out) == 256004 ]]'
   if [[ -f "$HOME/Library/Application Support/com.pais.handy/models/ggml-large-v3-q5_0.bin" || -n $(ls "$support"/models/whisper-large-v3*.gguf 2>/dev/null) ]]; then
     say -o "$tmp/say.aiff" "Ask Priya to update the YellowForce dashboard before Friday afternoon, and check every number twice." && \
       afconvert -f WAVE -d LEI16@16000 -c 1 "$tmp/say.aiff" "$tmp/say.wav"

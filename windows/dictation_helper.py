@@ -182,6 +182,9 @@ class Capture:
     def feed(self):
         while True:
             rec, chunk = self.chunks.get()
+            if chunk is None:  # the recording's last audio is in: the accurate pass need not wait for more
+                rec.closed.set()
+                continue
             try:
                 self.accurate.add(rec, chunk)
             except Exception as error:
@@ -259,6 +262,8 @@ class Capture:
             except Exception:
                 pass
         self.stream = None
+        if self.rec is not None:
+            self.chunks.put((self.rec, None))
         self.rec = None
 
 

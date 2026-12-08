@@ -55,7 +55,7 @@ PAUSE = 15                  # frames (300 ms) quieter than speech
 QUIET_DB = 8                # a frame within 8 dB of the noise floor is quiet
 SPEECH_DB = 12              # a piece whose loudest 20 ms is not 12 dB over the floor has no speech
 TAIL_KEEP = 25              # frames (0.5 s) kept after the last sound in a piece; longer silence makes Whisper invent endings
-SETTLE = 0.12               # s: audio still on its way when the router asks
+CLOSE_WAIT = 0.8            # s: at most this long for the last audio to arrive (the capture closes right after Handy stops)
 WAIT = float(os.environ.get("HANDY_ACCURATE_WAIT", 1.8))  # s: the paste step gives up at 2 (tests on slow machines: more)
 MAX_AGE = 20 * 60           # s: a recording older than this is never served
 
@@ -178,6 +178,7 @@ class Recording:
         self.texts = {}              # piece index -> text
         self.ended = False
         self.served = False
+        self.closed = threading.Event()  # the capture sent everything and closed (Mac: socket EOF; Windows: stop)
         self.language = "en"            # Handy's live model is English only too
         self.done = threading.Condition()
 
@@ -298,13 +299,13 @@ class Helper:
         if rec is None or rec.served or began - rec.began > MAX_AGE:
             return {"text": handy, "used": "handy", "why": "no recording captured"}
         rec.served = True
-        time.sleep(SETTLE)
+        rec.closed.wait(CLOSE_WAIT)  # every last word, even if the helper was busy while you talked
         with self.lock:
             rec.ended = True
             tail = rec.frames() - rec.cut
             self.maybe_cut(rec, final=True)
         with rec.done:
-            rec.done.wait_for(lambda: len(rec.texts) >= rec.pieces, timeout=WAIT - SETTLE)
+            rec.done.wait_for(lambda: len(rec.texts) >= rec.pieces, timeout=max(0.2, WAIT - (time.time() - began)))
         waited = time.time() - began
         info = {"seconds": round(rec.frames() / 50, 1), "pieces": rec.pieces, "tail": round(tail / 50, 1), "ms": int(waited * 1000)}
         if len(rec.texts) < rec.pieces or any(rec.texts[i] is None for i in rec.texts):
@@ -344,15 +345,19 @@ class Helper:
                     rec = Recording()
                     self.latest = rec
                     pending = bytearray(rest)
-                    while True:
-                        usable = len(pending) - len(pending) % 4
-                        if usable:
-                            self.add(rec, pending[:usable])
-                            del pending[:usable]
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        pending.extend(chunk)
+                    conn.settimeout(None)  # a recording can pause for minutes; the capture closes it when Handy stops
+                    try:
+                        while True:
+                            usable = len(pending) - len(pending) % 4
+                            if usable:
+                                self.add(rec, pending[:usable])
+                                del pending[:usable]
+                            chunk = conn.recv(1 << 20)
+                            if not chunk:
+                                break
+                            pending.extend(chunk)
+                    finally:
+                        rec.closed.set()
                 elif line.startswith(b"GET"):
                     handy = json.loads(line[3:].decode("utf-8") or "{}").get("handy", "")
                     reply = self.finish(handy)
@@ -453,7 +458,12 @@ def tokens(text):
 
 
 def choose(found, handy, language):
-    """The accurate model's text unless it clearly disagrees with Handy's (a gap, a wrong recording, made-up words)."""
+    """The accurate model's text, with Handy's words put back wherever the accurate pass missed a stretch of audio; Handy's
+    text alone if the two clearly are not the same recording (a gap, a wrong recording, made-up words).
+
+    Dec 8: the accurate pass lost the last 49 s of a 147 s dictation and its shorter text won, so the end was gone.
+    Now a run of 4+ words that only Handy has (anywhere, end included) goes back in, and the two count as the same
+    recording when most of the shorter one is in the longer one, whichever lost audio."""
     if not found.strip():
         return handy, "handy", "the accurate model heard nothing"
     if language == "fr":
@@ -464,28 +474,44 @@ def choose(found, handy, language):
     hk, wk = [k for _, k in h], [k for _, k in w]
     sm = SequenceMatcher(a=hk, b=wk, autojunk=False)
     ratio = sm.ratio()
-    if len(hk) >= 4 and (ratio < 0.5 or len(wk) < 0.6 * len(hk) or len(wk) > 1.6 * len(hk) + 3):
+    matched = sum(b.size for b in sm.get_matching_blocks())
+    if len(hk) >= 4 and matched < 0.6 * min(len(hk), len(wk)):
         return handy, "handy", f"too different from Handy's ({ratio:.2f}, {len(wk)} vs {len(hk)} words)"
-    blocks = [b for b in sm.get_matching_blocks() if b.size >= 2]
-    words = [t for t, _ in w]
-    note = ""
-    if blocks:
-        first, last = blocks[0], blocks[-1]
-        # Whisper's audio starts a moment after Handy's: put back up to 3 words it never heard.
-        if first.b == 0 and 1 <= first.a <= 3:
-            words = [t for t, _ in h[:first.a]] + words
-            note += f", +{first.a} opening word(s) from Handy"
-            shift = first.a
-        else:
-            shift = 0
-        # Words after everything Handy heard: a made-up "Thank you." or speech after Fn. Drop up to 6.
-        extra = len(wk) - (last.b + last.size)
-        if last.a + last.size == len(hk) and 1 <= extra <= 6:
-            words = words[:len(words) - extra]
-            if words and not re.search(r"[.?!]$", words[-1]):
-                words[-1] = words[-1].rstrip(",;:") + "."
-            note += f", -{extra} closing word(s) Handy did not hear"
-    return " ".join(words), "accurate", f"agrees with Handy's ({ratio:.2f}){note}"
+    ops = sm.get_opcodes()
+    words, notes, from_handy = [], "", 0
+
+    def put_back(tokens_):
+        nonlocal from_handy
+        add = [t for t, _ in tokens_]
+        if add and words and re.search(r"[.?!][\"”’)]*$", words[-1]) and add[0][:1].islower():
+            add[0] = add[0][:1].upper() + add[0][1:]
+        words.extend(add)
+        from_handy += len(add)
+
+    for n, (tag, i1, i2, j1, j2) in enumerate(ops):
+        last = n == len(ops) - 1
+        if tag == "equal":
+            words.extend(t for t, _ in w[j1:j2])
+        elif tag == "insert":
+            # Words after everything Handy heard: a made-up "Thank you." or speech after Fn. Drop up to 6.
+            if last and 1 <= j2 - j1 <= 6 and i1 == len(hk):
+                notes += f", -{j2 - j1} closing word(s) Handy did not hear"
+                if words and not re.search(r"[.?!]$", words[-1]):
+                    words[-1] = words[-1].rstrip(",;:") + "."
+            else:
+                words.extend(t for t, _ in w[j1:j2])
+        elif tag == "delete":
+            # Words only Handy has: Whisper's audio starts a moment late (up to 3 opening words), or it missed a stretch.
+            if (i1 == 0 and j1 == 0 and i2 <= 3) or i2 - i1 >= 4:
+                put_back(h[i1:i2])
+        else:  # replace: Handy has much more here than Whisper, which missed most of this stretch
+            if i2 - i1 >= 4 and i2 - i1 >= 3 * (j2 - j1) + 2:
+                put_back(h[i1:i2])
+            else:
+                words.extend(t for t, _ in w[j1:j2])
+    if from_handy:
+        notes += f", +{from_handy} word(s) from Handy where the accurate pass missed audio"
+    return " ".join(words), "accurate", f"agrees with Handy's ({ratio:.2f}){notes}"
 
 
 def resample(pcm, rate):
@@ -515,6 +541,7 @@ def run_file(path, handy=""):
     step = RATE // 10
     for i in range(0, len(pcm), step):  # as the watcher sends it, 100 ms at a time (here faster than real time)
         helper.add(rec, pcm[i:i + step].tobytes())
+    rec.closed.set()
     while not helper.jobs.empty():
         time.sleep(0.01)
     with rec.done:

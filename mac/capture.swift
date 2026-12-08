@@ -75,14 +75,81 @@ struct Decimator {
     }
 }
 
-/// One recording's audio to the helper. Everything that talks to coreaudiod or the socket runs on `control` or in
-/// the queue's callbacks on `work`, never on the watcher's main thread.
+/// One recording's audio on its way to the helper. The mic's callbacks only add to `pending`; this stream's own thread
+/// writes it out, so a helper busy for a moment (transcribing a piece) never costs any audio. Dec 8: with a 0.5 s write
+/// limit straight from the mic callback, one slow moment 98 s into a 147 s dictation ended the capture for good, and
+/// the last 49 s never reached the accurate pass.
+final class AudioStream {
+    private let fd: Int32
+    private let cond = NSCondition()
+    private var pending = Data()
+    private var closing = false
+    private let closed = DispatchSemaphore(value: 0)
+
+    init(fd: Int32) {
+        self.fd = fd
+        var tv = timeval(tv_sec: 10, tv_usec: 0)  // a helper that has not read anything for 10 s is gone
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let thread = Thread { [self] in run() }
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    func add(_ samples: [Float]) {
+        cond.lock()
+        if !closing {
+            samples.withUnsafeBytes { pending.append(contentsOf: $0) }
+            cond.signal()
+        }
+        cond.unlock()
+    }
+
+    /// Sends what is still waiting, then closes the socket (the helper then knows the recording is complete).
+    func finish() {
+        cond.lock()
+        closing = true
+        cond.signal()
+        cond.unlock()
+    }
+
+    private func run() {
+        var warned = false
+        while true {
+            cond.lock()
+            while pending.isEmpty && !closing { cond.wait() }
+            let chunk = pending
+            pending.removeAll(keepingCapacity: true)
+            let done = closing && chunk.isEmpty
+            cond.unlock()
+            if done { break }
+            if chunk.count > 2 * 64000, !warned {  // 16 kHz float32 = 64 kB a second
+                warned = true
+                log("accurate pass was slow to take audio (\(chunk.count / 64000)s waiting); none lost")
+            }
+            if !chunk.withUnsafeBytes({ writeAll(fd, $0) }) {
+                log("audio could not reach the accurate pass; Handy's text fills in")
+                cond.lock()
+                closing = true
+                pending.removeAll()
+                cond.unlock()
+                break
+            }
+        }
+        close(fd)
+        closed.signal()
+    }
+
+    /// Tests: waits until everything was sent and the socket closed.
+    func waitClosed(_ seconds: Double) -> Bool { closed.wait(timeout: .now() + seconds) == .success }
+}
+
+/// One recording's audio to the helper. Everything that talks to coreaudiod runs on `control` or in the queue's
+/// callbacks on `work`, never on the watcher's main thread; the socket is written by the recording's AudioStream.
 final class Capture {
     private let control = DispatchQueue(label: "capture-control")
     private let work = DispatchQueue(label: "capture")
     private var queue: AudioQueueRef?
-    private var fd: Int32 = -1          // written on `work`, opened and closed on `control` while no queue runs
-    private var broken = false          // set on `work` when the helper stops reading; `control` closes the socket
+    private var stream: AudioStream?    // set on `control` while no queue runs, used on `work`
     private var channels = 0
     private var decimator = Decimator()
     private var began = Date()
@@ -101,12 +168,11 @@ final class Capture {
         guard rate == 48000 else { log("accurate pass skipped: Handy Mics runs at \(Int(rate)) Hz"); return }
         channels = inputChannels(device)
         guard channels > 0 else { return }
-        broken = false
-        fd = connectUnix(accurateSocket, timeout: 0.5)
+        let fd = connectUnix(accurateSocket, timeout: 0.5)
         guard fd >= 0 else { return }
         var big: Int32 = 4 << 20
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, socklen_t(MemoryLayout<Int32>.size))
-        guard "REC\n".utf8CString.dropLast().withUnsafeBytes({ writeAll(fd, $0) }) else { close(fd); fd = -1; return }
+        guard "REC\n".utf8CString.dropLast().withUnsafeBytes({ writeAll(fd, $0) }) else { close(fd); return }
         decimator = Decimator()
         began = Date()
         let c = UInt32(channels)
@@ -118,7 +184,7 @@ final class Capture {
         guard AudioQueueNewInputWithDispatchQueue(&q, &format, 0, work, { [weak self] q, buffer, _, _, _ in
             self?.take(buffer.pointee)
             AudioQueueEnqueueBuffer(q, buffer, 0, nil)
-        }) == noErr, let q else { close(fd); fd = -1; return }
+        }) == noErr, let q else { close(fd); return }
         var uid = micsUID as CFString
         _ = withUnsafePointer(to: &uid) { AudioQueueSetProperty(q, kAudioQueueProperty_CurrentDevice, $0, UInt32(MemoryLayout<CFString>.size)) }
         for _ in 0..<8 {  // 50 ms each: the last words reach the helper within ~50 ms
@@ -126,7 +192,8 @@ final class Capture {
             AudioQueueAllocateBuffer(q, 2400 * 4 * c, &buffer)
             if let buffer { AudioQueueEnqueueBuffer(q, buffer, 0, nil) }
         }
-        guard AudioQueueStart(q, nil) == noErr else { AudioQueueDispose(q, true); close(fd); fd = -1; return }
+        stream = AudioStream(fd: fd)
+        guard AudioQueueStart(q, nil) == noErr else { AudioQueueDispose(q, true); stream?.finish(); stream = nil; return }
         queue = q
     }
 
@@ -134,13 +201,13 @@ final class Capture {
     private func stopHere() {
         if let q = queue { AudioQueueStop(q, true); AudioQueueDispose(q, true) }
         queue = nil
-        if fd >= 0 { close(fd) }
-        fd = -1
+        stream?.finish()
+        stream = nil
     }
 
-    /// Runs on `work`: mono, 16 kHz, to the helper. A helper that stops reading ends this capture, nothing else.
+    /// Runs on `work`: mono, 16 kHz, handed to the stream (never waits on the helper).
     private func take(_ buffer: AudioQueueBuffer) {
-        guard fd >= 0, !broken, Date().timeIntervalSince(began) < 900 else { return }
+        guard let stream, Date().timeIntervalSince(began) < 900 else { return }
         let frames = Int(buffer.mAudioDataByteSize) / (4 * channels)
         let p = buffer.mAudioData.assumingMemoryBound(to: Float.self)
         var mono = [Float](repeating: 0, count: frames)
@@ -150,7 +217,6 @@ final class Capture {
             for c in 0..<channels { sum += p[f * channels + c] }
             mono[f] = sum * scale
         }
-        let out = decimator.run(mono)
-        if !out.withUnsafeBytes({ writeAll(fd, $0) }) { broken = true }
+        stream.add(decimator.run(mono))
     }
 }

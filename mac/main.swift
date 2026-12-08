@@ -170,9 +170,13 @@ final class Recordings {
         return handyEnded.map { $0.timeIntervalSince(began) >= 1.0 } ?? true
     }
 
-    /// Handy logged that the recording ended (its own stop, before any text).
+    private var captureEnded = false
+
+    /// Handy logged that the recording ended (its own stop, before any text): the capture ends here too.
     func handyStopped() {
-        if began != nil, handyEnded == nil { handyEnded = Date() }
+        guard began != nil else { return }
+        if handyEnded == nil { handyEnded = Date() }
+        if !captureEnded { captureEnded = true; micClosed() }
     }
     private var finished = Date.distantPast
     private var timer: Timer?
@@ -194,6 +198,7 @@ final class Recordings {
         stopped = nil
         heard = false
         handyEnded = nil
+        captureEnded = false
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
     }
@@ -240,9 +245,11 @@ final class Recordings {
     private func update(recording: Bool) {
         guard let began else { return }
         if recording { stopped = nil; heard = true; return }
-        if stopped == nil { micClosed() }
         let stop = stopped ?? Date()
         stopped = stop
+        // macOS can say "not recording" for a moment mid-dictation: the capture ends only on Handy's own stop line
+        // (handyStopped) or after 2 s without Handy recording, never on one 0.25 s check (Dec 8).
+        if !captureEnded, Date().timeIntervalSince(stop) >= 2 { captureEnded = true; micClosed() }
         let length = stop.timeIntervalSince(began)
         guard Date().timeIntervalSince(stop) > quietGrace ?? (15 + length / 10) else { return }
         log("no text came out of a \(Int(length.rounded()))s recording (Handy heard no speech)")
@@ -383,6 +390,7 @@ func runWatch() -> Never {
         } else if line.contains("Live preview finalized") || line.contains("recording stopped after") {
             recordings.handyStopped()
         } else if line.contains(pasteMarker) {
+            capture.stop()
             recordings.pasted()
         } else if line.contains(cancelMarker) {
             recordings.cancelled()
@@ -730,12 +738,31 @@ func accurate(_ text: String) -> String {
 // A call with text is always a paste: Handy can carry HANDY_ROUTER_MODE=watch in its environment if the watcher
 // started it, and on Nov 9 every paste then turned into a second watcher and Handy hung on "Transcribing...".
 let calledWithText = CommandLine.arguments.count > 1
-switch calledWithText && !["punctuate", "accurate", "decimate"].contains(env["HANDY_ROUTER_MODE"] ?? "") ? nil : env["HANDY_ROUTER_MODE"] {
+// A mode this build does not know never falls through to a paste (Dec 8: a test call to an older build pasted "x").
+let knownModes: Set<String> = ["watch", "mics", "configure", "punctuate", "accurate", "stream", "decimate"]
+if let mode = env["HANDY_ROUTER_MODE"], !mode.isEmpty, !knownModes.contains(mode) {
+    FileHandle.standardError.write(Data("unknown HANDY_ROUTER_MODE \(mode); nothing pasted\n".utf8))
+    exit(2)
+}
+switch calledWithText && !["punctuate", "accurate", "decimate", "stream"].contains(env["HANDY_ROUTER_MODE"] ?? "") ? nil : env["HANDY_ROUTER_MODE"] {
 case "watch": runWatch()
 case "mics": print(syncMics()); exit(0)
 case "configure": print(configureHandy(binary: Bundle.main.executablePath ?? CommandLine.arguments[0])); exit(0)
 case "punctuate": print(punctuated(CommandLine.arguments.dropFirst().joined(separator: " "))); exit(0)  // what a paste would send
 case "accurate": print(accurate(CommandLine.arguments.dropFirst().joined(separator: " ")) + textSource); exit(0)
+case "stream":  // test hook: float32 16 kHz mono on stdin to the accurate socket, 50 ms every 10 ms, as the capture sends it
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    let samples = input.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    let fd = connectUnix(accurateSocket, timeout: 0.5)
+    guard fd >= 0, "REC\n".utf8CString.dropLast().withUnsafeBytes({ writeAll(fd, $0) }) else { print("no helper"); exit(1) }
+    let stream = AudioStream(fd: fd)
+    for i in stride(from: 0, to: samples.count, by: 800) {
+        stream.add(Array(samples[i..<min(i + 800, samples.count)]))
+        usleep(10_000)
+    }
+    stream.finish()
+    print(stream.waitClosed(30) ? "sent" : "stuck")
+    exit(0)
 case "decimate":  // test hook: 48 kHz float32 mono on stdin, the 16 kHz the accurate pass gets on stdout
     var d = Decimator()
     let input = FileHandle.standardInput.readDataToEndOfFile()
